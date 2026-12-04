@@ -1,0 +1,17 @@
+<vbox id="readingtime-prefs">
+  <groupbox>
+    <label><html:h2>Reading Time</html:h2></label>
+    <hbox align="center">
+      <label control="readingtime-wpm" value="Reading speed (words per minute):"/>
+      <html:input id="readingtime-wpm" type="number" min="50" max="2000" step="1"
+                  preference="extensions.readingtime.wpm"/>
+    </hbox>
+    <description>
+      Reading time is calculated from the full-text index of each item's attachments
+      (PDF, EPUB, web snapshot). Items without an indexed attachment show no value.
+      If Zotero only indexed part of a document (see the full-text indexing limits
+      in Settings → Search), the value is extrapolated and prefixed with “~”.
+      A typical adult reading speed for non-fiction is about 238 words per minute.
+    </description>
+  </groupbox>
+</vbox>
