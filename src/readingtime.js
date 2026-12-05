@@ -132,6 +132,10 @@ ReadingTime = {
   renderCell(data, column, doc) {
     const span = doc.createElement("span");
     span.className = `cell ${column.className}`;
+    // Right-align, like other numeric values (works whether the cell is
+    // laid out as a block or as a flex container)
+    span.style.textAlign = "right";
+    span.style.justifyContent = "flex-end";
     span.textContent = this.formatCellData(data);
     return span;
   },
