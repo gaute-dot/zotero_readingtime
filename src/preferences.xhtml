@@ -8,10 +8,35 @@
     </hbox>
     <description>
       Reading time is calculated from the full-text index of each item's attachments
-      (PDF, EPUB, web snapshot). Items without an indexed attachment show no value.
-      If Zotero only indexed part of a document (see the full-text indexing limits
-      in Settings → Search), the value is extrapolated and prefixed with “~”.
-      A typical adult reading speed for non-fiction is about 238 words per minute.
+      (PDF, EPUB, web snapshot). If Zotero only indexed part of a document (see the
+      full-text indexing limits in Settings → Search), the value is extrapolated and
+      shown with “~”. A typical adult reading speed for non-fiction is about 238 words
+      per minute.
+    </description>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2>Reference lists</html:h2></label>
+    <checkbox id="readingtime-exclude-refs" preference="extensions.readingtime.excludeRefs"
+              label="Leave out the reference list"/>
+    <description>
+      Stops counting at the last heading such as “References”, “Bibliography” or
+      “Litteratur” in the second half of the document. Only applies to fully indexed
+      documents; hover over a value to see whether a reference list was found.
+    </description>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2>Items without indexed text</html:h2></label>
+    <hbox align="center">
+      <label control="readingtime-wpp" value="Words per page:"/>
+      <html:input id="readingtime-wpp" type="number" min="50" max="2000" step="1"
+                  preference="extensions.readingtime.wordsPerPage"/>
+    </hbox>
+    <description>
+      Items without indexed text are estimated from the Pages or # of Pages field.
+      These estimates are shown with “≈” so they can be told apart from counts based
+      on the actual text.
     </description>
   </groupbox>
 </vbox>

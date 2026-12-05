@@ -2,23 +2,48 @@
 
 A Zotero 7 plugin that adds a **Reading Time** column to the item list.
 
-## How it works
+## Features
+
+**Reading Time column.** Estimated time to read each item. Turn it on
+by right-clicking any column header in the item list.
 
 - The estimate is based on the word count of Zotero's full-text index
-  for each item's attachments (PDF, EPUB, web snapshot).
-- A regular item uses the attachment with the most words. A PDF and a
-  snapshot of the same article are therefore not added together.
-- Items that have no indexed attachment show an empty cell.
+  for each item's attachments (PDF, EPUB, web snapshot). A regular item
+  uses the attachment with the most words, so a PDF and a snapshot of the
+  same article are not added together.
 - Zotero sometimes indexes only part of a document, because of the limits
-  under *Settings → Search → Full-Text Cache*. In that case the value is
-  scaled up to the whole document and shown with a `~` prefix.
-- Values are shown as `12 min` or `1 h 25 min`. Sorting the column
-  sorts by minutes.
+  under *Settings → Search*. In that case the count is scaled up to the
+  whole document and shown with `~`.
+- Items without indexed text are estimated from the *Pages* or
+  *# of Pages* field (400 words per page by default) and shown with `≈`.
+- Values look like `12 min` or `1 h 25 min`, and sorting the column sorts
+  by minutes.
+- Hover over a value to see the details: words, pages, how much was
+  indexed, and whether a reference list was left out.
+
+**Time Left column.** For documents opened in Zotero's reader, this shows
+the time left from the last reading position. Finished documents show
+`Done` and unopened documents stay blank. It works for PDFs, using the
+last page read, and for web snapshots, using how far you have scrolled.
+EPUBs are not supported.
+
+**Total for selected items.** When several items are selected, the item
+pane shows their combined reading time and the time left, plus how many
+of the selected items have an estimate.
+
+**Faster start-up.** Word counts are saved in `readingtime-cache.json` in
+the Zotero data directory. A document's text is only read again when its
+full-text index changes.
 
 ## Settings
 
-*Settings → Reading Time* sets the reading speed in words per minute.
-The default is 238 WPM.
+*Settings → Reading Time*:
+
+- **Reading speed** in words per minute (default 238).
+- **Leave out the reference list.** Stops counting at the last heading
+  such as "References", "Bibliography" or "Litteratur" in the second half
+  of the document. This only applies to fully indexed documents.
+- **Words per page** for estimates from the *Pages* field (default 400).
 
 ## Install
 
@@ -26,7 +51,7 @@ The default is 238 WPM.
 2. In Zotero, go to *Tools → Plugins*, click the gear icon and choose
    *Install Plugin From File…*, then select the `.xpi`.
 3. Right-click any column header in the item list and enable
-   **Reading Time**.
+   **Reading Time** and, if wanted, **Time Left**.
 
 If items show no value, make sure their attachments are indexed.
 To index an attachment, right-click it and choose *Reindex Item*, or use
