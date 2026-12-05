@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Reading Time",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Adds a Reading Time column to the item list, estimated from Zotero's full-text index.",
   "author": "gaute-dot",
   "homepage_url": "https://github.com/gaute-dot/zotero_readingtime",
