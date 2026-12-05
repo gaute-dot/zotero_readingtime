@@ -209,30 +209,128 @@ ReadingTime = {
     if (this._shutdown || att.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) {
       return null;
     }
-    const cacheFile = Zotero.FullText.getItemCacheFile(att);
-    if (!cacheFile || !(await IOUtils.exists(cacheFile.path))) {
+
+    const source = await this.readIndexedText(att);
+    if (!source) {
+      this.log(`item ${att.id}: no indexed text found`);
       return null;
     }
-    const text = await Zotero.File.getContentsAsync(cacheFile.path);
-    let words = this.countWords(text);
+    let words = this.countWords(source.text);
     if (!words) {
+      this.log(`item ${att.id}: indexed text is empty (${source.from})`);
       return null;
     }
 
-    // Extrapolate when only part of the document was indexed
+    // Extrapolate when only part of the document was indexed. Failures
+    // here must never discard the word count itself.
     let estimated = false;
-    const pages = await Zotero.FullText.getPages(att.id);
-    if (pages && pages.total > 0 && pages.indexedPages > 0 && pages.indexedPages < pages.total) {
-      words = Math.round(words * (pages.total / pages.indexedPages));
-      estimated = true;
-    } else {
-      const chars = await Zotero.FullText.getChars(att.id);
-      if (chars && chars.total > 0 && chars.indexedChars > 0 && chars.indexedChars < chars.total) {
-        words = Math.round(words * (chars.total / chars.indexedChars));
+    try {
+      const ratio = await this.getIndexedRatio(att, source);
+      if (ratio > 0 && ratio < 1) {
+        words = Math.round(words / ratio);
         estimated = true;
       }
+    } catch (e) {
+      this.log(`item ${att.id}: could not check partial indexing: ${e}`);
     }
+
+    this.log(`item ${att.id}: ${words} words from ${source.from}${estimated ? " (extrapolated)" : ""}`);
     return { words, estimated };
+  },
+
+  /**
+   * Returns { text, from, meta } or null. Tries the regular full-text
+   * cache first, then the unprocessed file used for full-text content
+   * synced from another device that has not been indexed locally yet.
+   */
+  async readIndexedText(att) {
+    const candidates = [];
+    try {
+      const f = Zotero.FullText.getItemCacheFile(att);
+      if (f) {
+        candidates.push({ path: f.path, from: ".zotero-ft-cache", json: false });
+      }
+    } catch (e) {
+      this.log(`item ${att.id}: getItemCacheFile failed: ${e}`);
+    }
+    try {
+      const dir = Zotero.Attachments.getStorageDirectory(att);
+      const cache = dir.clone();
+      cache.append(".zotero-ft-cache");
+      const unprocessed = dir.clone();
+      unprocessed.append(".zotero-ft-unprocessed");
+      if (!candidates.some((c) => c.path === cache.path)) {
+        candidates.push({ path: cache.path, from: ".zotero-ft-cache", json: false });
+      }
+      candidates.push({ path: unprocessed.path, from: ".zotero-ft-unprocessed", json: true });
+    } catch (e) {
+      this.log(`item ${att.id}: storage directory lookup failed: ${e}`);
+    }
+
+    for (const c of candidates) {
+      let contents;
+      try {
+        if (!Zotero.File.pathToFile(c.path).exists()) {
+          continue;
+        }
+        contents = await Zotero.File.getContentsAsync(c.path);
+      } catch (e) {
+        this.log(`item ${att.id}: could not read ${c.path}: ${e}`);
+        continue;
+      }
+      if (!contents) {
+        continue;
+      }
+      if (!c.json) {
+        return { text: contents, from: c.from, meta: null };
+      }
+      try {
+        const data = JSON.parse(contents);
+        if (data && typeof data.text === "string" && data.text) {
+          return { text: data.text, from: c.from, meta: data };
+        }
+      } catch (e) {
+        this.log(`item ${att.id}: could not parse ${c.path}: ${e}`);
+      }
+    }
+    return null;
+  },
+
+  /** Fraction of the document that was indexed (0..1), or 0 if unknown. */
+  async getIndexedRatio(att, source) {
+    const ratio = (indexed, total) =>
+      total > 0 && indexed > 0 && indexed < total ? indexed / total : 0;
+
+    if (source.meta) {
+      const m = source.meta;
+      const r = ratio(m.indexedPages, m.totalPages) || ratio(m.indexedChars, m.totalChars);
+      if (r) {
+        return r;
+      }
+    }
+
+    let r = 0;
+    try {
+      const pages = await Zotero.FullText.getPages(att.id);
+      if (pages) {
+        r = ratio(pages.indexedPages, pages.total ?? pages.totalPages);
+      }
+    } catch (e) {
+      this.log(`item ${att.id}: getPages failed: ${e}`);
+    }
+    // getChars was removed in Zotero 10
+    if (r || typeof Zotero.FullText.getChars !== "function") {
+      return r;
+    }
+    try {
+      const chars = await Zotero.FullText.getChars(att.id);
+      if (chars) {
+        r = ratio(chars.indexedChars, chars.total ?? chars.totalChars);
+      }
+    } catch (e) {
+      this.log(`item ${att.id}: getChars failed: ${e}`);
+    }
+    return r;
   },
 
   countWords(text) {
@@ -293,10 +391,25 @@ ReadingTime = {
 
   refreshColumns() {
     const mgr = Zotero.ItemTreeManager;
-    if (typeof mgr.refreshColumns === "function") {
-      mgr.refreshColumns();
-    } else {
-      Zotero.Notifier.trigger("refresh", "itemtree", [], {}, true);
+    try {
+      if (typeof mgr.refreshColumns === "function") {
+        mgr.refreshColumns();
+      } else {
+        Zotero.Notifier.trigger("refresh", "itemtree", [], {}, true);
+      }
+    } catch (e) {
+      this.log(`refreshColumns failed: ${e}`);
+    }
+    // Fallback: force the visible rows of every item list to redraw
+    try {
+      for (const win of Zotero.getMainWindows()) {
+        const tree = win.ZoteroPane && win.ZoteroPane.itemsView && win.ZoteroPane.itemsView.tree;
+        if (tree && typeof tree.invalidate === "function") {
+          tree.invalidate();
+        }
+      }
+    } catch (e) {
+      this.log(`tree redraw failed: ${e}`);
     }
   },
 

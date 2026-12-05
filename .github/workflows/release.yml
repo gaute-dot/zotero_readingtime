@@ -1,0 +1,92 @@
+name: Release
+
+# Runs whenever main changes. If the version in src/manifest.json has no
+# GitHub Release yet, it builds the .xpi, publishes a release tagged
+# v<version>, and records the version in updates.json so Zotero's
+# "Check for Updates" finds it.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read plugin version
+        run: |
+          echo "VERSION=$(jq -r .version src/manifest.json)" >> "$GITHUB_ENV"
+          echo "ADDON_ID=$(jq -r .applications.zotero.id src/manifest.json)" >> "$GITHUB_ENV"
+          echo "MIN_VERSION=$(jq -r .applications.zotero.strict_min_version src/manifest.json)" >> "$GITHUB_ENV"
+          echo "MAX_VERSION=$(jq -r .applications.zotero.strict_max_version src/manifest.json)" >> "$GITHUB_ENV"
+
+      - name: Skip if this version is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists; nothing to do."
+            echo "SKIP=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build .xpi
+        if: env.SKIP != 'true'
+        run: ./build.sh
+
+      - name: Create release
+        if: env.SKIP != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "build/zotero-readingtime-$VERSION.xpi" \
+            --target "$GITHUB_SHA" \
+            --title "Reading Time $VERSION" \
+            --generate-notes
+
+      - name: Update updates.json
+        if: env.SKIP != 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os
+          v = os.environ["VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          addon = os.environ["ADDON_ID"]
+          path = "updates.json"
+          try:
+              with open(path) as f:
+                  data = json.load(f)
+          except FileNotFoundError:
+              data = {"addons": {}}
+          updates = data.setdefault("addons", {}).setdefault(addon, {}).setdefault("updates", [])
+          updates[:] = [u for u in updates if u.get("version") != v]
+          updates.append({
+              "version": v,
+              "update_link": f"https://github.com/{repo}/releases/download/v{v}/zotero-readingtime-{v}.xpi",
+              "applications": {"zotero": {
+                  "strict_min_version": os.environ["MIN_VERSION"],
+                  "strict_max_version": os.environ["MAX_VERSION"],
+              }},
+          })
+          with open(path, "w") as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+          if git diff --quiet -- updates.json; then
+            echo "updates.json already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add updates.json
+          git commit -m "Update updates.json for v$VERSION"
+          git push origin HEAD:main
