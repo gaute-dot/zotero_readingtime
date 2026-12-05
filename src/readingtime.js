@@ -318,7 +318,8 @@ ReadingTime = {
     } catch (e) {
       this.log(`item ${att.id}: getPages failed: ${e}`);
     }
-    if (r) {
+    // getChars was removed in Zotero 10
+    if (r || typeof Zotero.FullText.getChars !== "function") {
       return r;
     }
     try {
