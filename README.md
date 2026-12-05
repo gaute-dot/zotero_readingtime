@@ -35,3 +35,21 @@ To index an attachment, right-click it and choose *Reindex Item*, or use
 ## Requirements
 
 Zotero 7 through 10.
+
+## Updates
+
+Zotero checks `updates.json` on the `main` branch about once a day.
+You can also check manually under *Tools → Plugins → gear icon →
+Check for Updates*.
+
+## Releasing a new version
+
+1. Raise `version` in `src/manifest.json`, for example to `1.0.4`. Also
+   raise `strict_max_version` if a new Zotero version is supported.
+2. Merge the change into `main`.
+
+The *Release* workflow (`.github/workflows/release.yml`) then runs. It
+builds the `.xpi`, publishes a GitHub Release tagged `v<version>`, and
+adds the version to `updates.json`. Installed copies of the plugin pick
+up the new version at their next update check. If a release for the
+version already exists, the workflow does nothing.
