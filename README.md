@@ -18,8 +18,8 @@ by right-clicking any column header in the item list.
   *# of Pages* field (400 words per page by default) and shown with `≈`.
 - Values look like `12 min` or `1 h 25 min`, and sorting the column sorts
   by minutes.
-- Hover over a value to see the details: words, pages, how much was
-  indexed, and whether a reference list was left out.
+- Values for items where only some pages are counted are shown with `§`
+  (see *Reading Time section* below).
 
 **Time Left column.** For documents opened in Zotero's reader, this shows
 the time left from the last reading position. Finished documents show
@@ -30,6 +30,23 @@ EPUBs are not supported.
 **Total for selected items.** When several items are selected, the item
 pane shows their combined reading time and the time left, plus how many
 of the selected items have an estimate.
+
+**Reading Time section.** Select a single item to see a *Reading Time*
+section in the item pane. It shows the details behind the estimate:
+words, pages, how much was indexed, whether a reference list was left
+out, and the reading position.
+
+For a regular item you can also choose **pages to read**, using printed
+page numbers, e.g. `45-89, 120-150`. Only those pages are counted: the
+time is the chosen share of the document's pages, or chosen pages ×
+words per page when there is no indexed text. The choice is saved in the
+item's *Extra* field as `Reading pages: 45-89, 120-150`, so it syncs and
+can also be edited there. Leave the field empty to count the whole item.
+
+Time Left needs to know which PDF page each printed page is on. This is
+detected from your annotations in the PDF, or from the *Pages* field for
+articles and chapters. It can also be set by hand as an offset (PDF page =
+printed page + offset), which is saved as `Reading pages offset: 16`.
 
 **Faster start-up.** Word counts are saved in `readingtime-cache.json` in
 the Zotero data directory. A document's text is only read again when its

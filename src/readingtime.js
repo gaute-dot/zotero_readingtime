@@ -64,6 +64,7 @@ ReadingTime = {
   _notifierID: null,
   _prefObserverIDs: [],
   _windows: new Map(),
+  _sectionKey: null,
   _shutdown: false,
 
   init({ id, version, rootURI }) {
@@ -90,6 +91,7 @@ ReadingTime = {
     });
 
     await this.loadPersisted();
+    this.registerSection();
 
     await this.registerColumn({
       dataKey: this.COLUMN_TOTAL,
@@ -145,6 +147,14 @@ ReadingTime = {
       }
     }
     this._columnKeys = [];
+    if (this._sectionKey) {
+      try {
+        Zotero.ItemPaneManager.unregisterSection(this._sectionKey);
+      } catch (e) {
+        this.log(`could not unregister section: ${e}`);
+      }
+      this._sectionKey = null;
+    }
     if (this._notifierID) {
       Zotero.Notifier.unregisterObserver(this._notifierID);
       this._notifierID = null;
@@ -255,46 +265,283 @@ ReadingTime = {
 
   getTotalCellData(item) {
     const entry = this.getEntry(item);
-    if (!entry) {
+    if (entry === undefined) {
       return "";
     }
-    const words = this.effectiveWords(entry);
-    if (!words) {
-      return "";
-    }
-    const minutes = this.minutesFor(words);
-    const flags = entry.pageEstimate ? "p" : (entry.estimated ? "e" : "");
-    return this.encode(minutes, flags, this.describeEntry(entry, words));
+    const est = this.estimate(item, entry);
+    return est ? this.encode(est.minutes, est.flags, est.tooltip) : "";
   },
 
   getLeftCellData(item) {
     const entry = this.getEntry(item);
-    if (!entry || entry.pageEstimate) {
+    if (entry === undefined) {
+      return "";
+    }
+    const est = this.estimate(item, entry);
+    if (!est || !entry) {
       return "";
     }
     const progress = this.getProgress(entry);
-    if (!progress) {
+    const left = this.estimateLeft(item, entry, progress, est);
+    if (!left) {
       return "";
     }
-    const left = this.timeLeft(entry, progress);
     if (left.done) {
-      return this.encode(0, "d", `Finished (${progress.label})`);
+      return this.encode(0, "d", `Finished (${left.label})`);
     }
-    const flags = entry.estimated ? "e" : "";
-    const total = this.formatMinutes(this.minutesFor(this.effectiveWords(entry)));
-    return this.encode(left.minutes, flags,
-      `${progress.label} · ${this.formatMinutes(left.minutes)} of ${total} left`);
+    return this.encode(left.minutes, est.flags,
+      `${left.label} · ${this.formatMinutes(left.minutes)} of ${this.formatMinutes(est.minutes)} left`);
   },
 
-  /** Remaining time for an entry, given a reading position. */
-  timeLeft(entry, progress) {
+  /**
+   * Reading time for an item: { words, minutes, flags, tooltip, selection }
+   * or null. Honours the pages chosen in the item's Extra field.
+   *   flags: s = chosen pages (§), p = estimate from pages (≈),
+   *          e = extrapolated from a partial index (~)
+   */
+  estimate(item, entry) {
+    const sel = this.getSelection(item);
+    if (sel) {
+      let words;
+      let how;
+      if (entry && !entry.pageEstimate && entry.totalPages && entry.words) {
+        const share = Math.min(1, sel.count / entry.totalPages);
+        words = entry.words * share;
+        how = `${this.formatNumber(sel.count)} of ${this.formatNumber(entry.totalPages)} pages`
+          + ` · ${this.formatNumber(words)} of ${this.formatNumber(entry.words)} words`;
+      } else {
+        words = sel.count * this.getWordsPerPage();
+        how = `${this.formatNumber(sel.count)} pages × ${this.formatNumber(this.getWordsPerPage())} words per page`;
+      }
+      return {
+        words,
+        minutes: this.minutesFor(words),
+        flags: "s",
+        selection: sel,
+        tooltip: `Chosen pages ${sel.text}: ${how} · ${this.getWPM()} wpm`,
+      };
+    }
+    const words = this.effectiveWords(entry);
+    if (!words) {
+      return null;
+    }
+    return {
+      words,
+      minutes: this.minutesFor(words),
+      flags: entry.pageEstimate ? "p" : (entry.estimated ? "e" : ""),
+      selection: null,
+      tooltip: this.describeEntry(entry, words),
+    };
+  },
+
+  /**
+   * Time left from the reading position: { done, minutes, label } or null
+   * when the item has not been opened (or the position can't be used).
+   */
+  estimateLeft(item, entry, progress, est) {
+    if (!progress || !est) {
+      return null;
+    }
+    if (est.selection) {
+      if (progress.pageIndex === null || progress.pageIndex === undefined) {
+        return null;
+      }
+      const sel = est.selection;
+      const offset = this.getOffset(item, entry, sel).offset;
+      const printed = progress.pageIndex + 1 - offset;
+      const lastPage = sel.ranges[sel.ranges.length - 1][1];
+      const label = offset
+        ? `printed page ${printed} (PDF page ${progress.pageIndex + 1})`
+        : `page ${printed}`;
+      if (printed >= lastPage) {
+        return { done: true, minutes: 0, label };
+      }
+      let remainingPages = 0;
+      for (const [a, b] of sel.ranges) {
+        const from = Math.max(a, printed);
+        if (b >= from) {
+          remainingPages += b - from + 1;
+        }
+      }
+      const minutes = this.minutesFor(est.words * remainingPages / sel.count);
+      return { done: minutes === 0, minutes, label };
+    }
+    if (!entry || entry.pageEstimate) {
+      return null;
+    }
     if (progress.done) {
-      return { done: true, minutes: 0, words: 0 };
+      return { done: true, minutes: 0, label: progress.label };
+    }
+    if (progress.fraction === null || progress.fraction === undefined) {
+      return null;
     }
     const readWords = progress.fraction * this.wholeWords(entry);
-    const remaining = Math.max(0, this.effectiveWords(entry) - readWords);
+    const remaining = Math.max(0, est.words - readWords);
     const minutes = this.minutesFor(remaining);
-    return { done: minutes === 0, minutes, words: remaining };
+    return { done: minutes === 0, minutes, label: progress.label };
+  },
+
+  // ---------------------------------------------------------------
+  // Chosen pages (stored in the item's Extra field)
+  //
+  //   Reading pages: 45-89, 120-150
+  //   Reading pages offset: 16        (optional: PDF page = printed + 16)
+  // ---------------------------------------------------------------
+
+  EXTRA_PAGES: /^Reading pages:[ \t]*(.*)$/im,
+  EXTRA_OFFSET: /^Reading pages offset:[ \t]*(-?\d+)[ \t]*$/im,
+
+  getExtra(item) {
+    try {
+      return item.getField("extra") || "";
+    } catch (e) {
+      return "";
+    }
+  },
+
+  /** { text, ranges, count, offset } from the Extra field, or null. */
+  getSelection(item) {
+    if (!item || !item.isRegularItem || !item.isRegularItem()) {
+      return null;
+    }
+    const extra = this.getExtra(item);
+    const m = this.EXTRA_PAGES.exec(extra);
+    if (!m) {
+      return null;
+    }
+    const ranges = this.parseRanges(m[1]);
+    if (!ranges) {
+      return null;
+    }
+    const o = this.EXTRA_OFFSET.exec(extra);
+    return {
+      text: this.formatRanges(ranges),
+      ranges,
+      count: ranges.reduce((n, [a, b]) => n + b - a + 1, 0),
+      offset: o ? parseInt(o[1], 10) : null,
+    };
+  },
+
+  /**
+   * "45-89, 120-150, 200" -> [[45, 89], [120, 150], [200, 200]], sorted
+   * and merged. Returns null for empty or invalid input.
+   */
+  parseRanges(text) {
+    const parts = String(text || "").split(/[,;]/).map((p) => p.trim()).filter(Boolean);
+    if (!parts.length) {
+      return null;
+    }
+    const ranges = [];
+    for (const part of parts) {
+      let m = /^(\d+)\s*[-‐-―]\s*(\d+)$/.exec(part);
+      if (m) {
+        const a = parseInt(m[1], 10);
+        const b = parseInt(m[2], 10);
+        if (!a || b < a || b - a > 10000) {
+          return null;
+        }
+        ranges.push([a, b]);
+        continue;
+      }
+      m = /^(\d+)$/.exec(part);
+      if (m && parseInt(m[1], 10) > 0) {
+        ranges.push([parseInt(m[1], 10), parseInt(m[1], 10)]);
+        continue;
+      }
+      return null;
+    }
+    ranges.sort((x, y) => x[0] - y[0]);
+    const merged = [ranges[0].slice()];
+    for (const [a, b] of ranges.slice(1)) {
+      const last = merged[merged.length - 1];
+      if (a <= last[1] + 1) {
+        last[1] = Math.max(last[1], b);
+      } else {
+        merged.push([a, b]);
+      }
+    }
+    return merged;
+  },
+
+  formatRanges(ranges) {
+    return ranges.map(([a, b]) => (a === b ? `${a}` : `${a}–${b}`)).join(", ");
+  },
+
+  /**
+   * How printed page numbers map to PDF pages, as
+   * { offset, source } with PDF page = printed page + offset.
+   */
+  getOffset(item, entry, sel) {
+    if (sel && sel.offset !== null && sel.offset !== undefined) {
+      return { offset: sel.offset, source: "set for this item" };
+    }
+    // Annotations store both the printed page label and the PDF page
+    try {
+      const att = entry && entry.attID ? Zotero.Items.get(entry.attID) : null;
+      const annotations = att && typeof att.getAnnotations === "function" ? att.getAnnotations() : [];
+      const counts = new Map();
+      for (const a of annotations) {
+        const labelText = String(a.annotationPageLabel || "").trim();
+        if (!/^\d+$/.test(labelText)) {
+          continue;
+        }
+        let pos = a.annotationPosition;
+        if (typeof pos === "string") {
+          pos = JSON.parse(pos);
+        }
+        if (pos && Number.isInteger(pos.pageIndex)) {
+          const offset = pos.pageIndex + 1 - parseInt(labelText, 10);
+          counts.set(offset, (counts.get(offset) || 0) + 1);
+        }
+      }
+      if (counts.size) {
+        const [offset] = [...counts.entries()].sort((x, y) => y[1] - x[1])[0];
+        return { offset, source: "detected from annotations" };
+      }
+    } catch (e) {
+      this.log(`offset from annotations failed: ${e}`);
+    }
+    // Articles and chapters: the PDF starts at the first page in Pages
+    try {
+      const m = /^\s*(\d+)/.exec(item.getField("pages") || "");
+      if (m && parseInt(m[1], 10) > 1) {
+        return { offset: 1 - parseInt(m[1], 10), source: "from the Pages field" };
+      }
+    } catch (e) {
+      // Pages is not valid for this item type
+    }
+    return { offset: 0, source: "assumed" };
+  },
+
+  /** Writes the chosen pages and offset to the item's Extra field. */
+  async saveSelection(item, pagesText, offsetText) {
+    const pages = String(pagesText || "").trim();
+    const ranges = pages ? this.parseRanges(pages) : null;
+    if (pages && !ranges) {
+      throw new Error("Use page numbers like 45-89, 120-150");
+    }
+    const offsetStr = String(offsetText === undefined || offsetText === null ? "" : offsetText).trim();
+    if (offsetStr && !/^-?\d+$/.test(offsetStr)) {
+      throw new Error("The offset must be a whole number");
+    }
+    const lines = this.getExtra(item).split("\n")
+      .filter((l) => !/^Reading pages( offset)?:/i.test(l));
+    while (lines.length && !lines[lines.length - 1].trim()) {
+      lines.pop();
+    }
+    if (ranges) {
+      lines.push(`Reading pages: ${this.formatRanges(ranges).replace(/–/g, "-")}`);
+      if (offsetStr) {
+        lines.push(`Reading pages offset: ${parseInt(offsetStr, 10)}`);
+      }
+    }
+    const extra = lines.join("\n");
+    if (extra === this.getExtra(item)) {
+      return false;
+    }
+    item.setField("extra", extra);
+    await item.saveTx();
+    return true;
   },
 
   encode(minutes, flags, tooltip) {
@@ -323,7 +570,9 @@ ReadingTime = {
     if (d.flags.includes("d")) {
       return "Done";
     }
-    const prefix = d.flags.includes("p") ? "≈" : (d.flags.includes("e") ? "~" : "");
+    const prefix = d.flags.includes("s") ? "\u00a7"
+      : d.flags.includes("p") ? "\u2248"
+        : d.flags.includes("e") ? "~" : "";
     return prefix + this.formatMinutes(d.minutes);
   },
 
@@ -453,10 +702,14 @@ ReadingTime = {
       return Object.assign({}, best);
     }
     const pages = this.getPageCount(item);
+    const pdf = item.getAttachments().map((id) => Zotero.Items.get(id))
+      .find((a) => a && a.attachmentContentType === "application/pdf");
     if (pages) {
-      return { pageEstimate: pages, from: "pages", words: 0, wordsNoRefs: null, estimated: true };
+      return { pageEstimate: pages, from: "pages", words: 0, wordsNoRefs: null, estimated: true,
+        attID: pdf ? pdf.id : null };
     }
-    return null;
+    // Nothing to count, but remember the PDF so chosen pages can use it
+    return pdf ? { words: 0, wordsNoRefs: null, estimated: false, from: "none", attID: pdf.id } : null;
   },
 
   async computeAttachment(att) {
@@ -791,12 +1044,16 @@ ReadingTime = {
       if (pageIndex === null && state && Number.isInteger(state.pageIndex)) {
         pageIndex = state.pageIndex;
       }
-      const total = entry.totalPages;
-      if (pageIndex === null || !total) {
+      if (pageIndex === null) {
         return null;
+      }
+      const total = entry.totalPages;
+      if (!total) {
+        return { pageIndex, fraction: null, done: false, label: `page ${pageIndex + 1}` };
       }
       const page = Math.min(pageIndex + 1, total);
       return {
+        pageIndex,
         fraction: pageIndex / total,
         done: page >= total,
         label: `page ${page} of ${total}`,
@@ -806,6 +1063,7 @@ ReadingTime = {
     if (type === "text/html" && state && typeof state.scrollYPercent === "number") {
       const pct = Math.max(0, Math.min(100, state.scrollYPercent));
       return {
+        pageIndex: null,
         fraction: pct / 100,
         done: pct / 100 >= this.DONE_FRACTION,
         label: `scrolled ${Math.round(pct)}%`,
@@ -830,6 +1088,164 @@ ReadingTime = {
   },
 
   // ---------------------------------------------------------------
+  // Item pane section (details and chosen pages for one item)
+  // ---------------------------------------------------------------
+
+  SECTION_BODY: `
+    <html:div class="readingtime-section" style="display: flex; flex-direction: column; gap: 8px; padding-block: 4px;">
+      <html:div class="rt-summary" style="font-weight: 600;"></html:div>
+      <html:div class="rt-details" style="opacity: 0.8; line-height: 1.4;"></html:div>
+      <html:div class="rt-edit" style="display: flex; flex-direction: column; gap: 6px;">
+        <html:label style="display: flex; flex-direction: column; gap: 2px;">
+          <html:span>Pages to read (printed page numbers)</html:span>
+          <html:input class="rt-pages" type="text" placeholder="All pages, or e.g. 45-89, 120-150"/>
+        </html:label>
+        <html:label class="rt-offset-row" style="display: flex; flex-direction: column; gap: 2px;">
+          <html:span>PDF page offset (PDF page = printed page + offset)</html:span>
+          <html:input class="rt-offset" type="text" inputmode="numeric" placeholder="Automatic"/>
+        </html:label>
+        <html:div class="rt-note" style="opacity: 0.7; font-size: 0.9em;"></html:div>
+        <html:div class="rt-error" style="color: var(--accent-red, #d00); font-size: 0.9em;"></html:div>
+      </html:div>
+    </html:div>`,
+
+  registerSection() {
+    if (!Zotero.ItemPaneManager || typeof Zotero.ItemPaneManager.registerSection !== "function") {
+      this.log("item pane sections not supported");
+      return;
+    }
+    this._sectionKey = Zotero.ItemPaneManager.registerSection({
+      paneID: "readingtime-section",
+      pluginID: this.id,
+      header: { l10nID: "readingtime-section-header", icon: this.rootURI + "icon.svg" },
+      sidenav: { l10nID: "readingtime-section-sidenav", icon: this.rootURI + "icon.svg" },
+      bodyXHTML: this.SECTION_BODY,
+      onInit: ({ body, refresh }) => this.initSection(body, refresh),
+      onItemChange: ({ item, setEnabled }) => {
+        setEnabled(!!item && (item.isRegularItem() || item.isAttachment()));
+      },
+      onRender: (props) => this.renderSection(props),
+      onAsyncRender: (props) => this.renderSectionAsync(props),
+    });
+  },
+
+  initSection(body, refresh) {
+    const save = async () => {
+      const item = body._readingTimeItem;
+      if (!item || !item.isRegularItem() || !body._readingTimeEditable) {
+        return;
+      }
+      const error = body.querySelector(".rt-error");
+      error.textContent = "";
+      try {
+        await this.saveSelection(item,
+          body.querySelector(".rt-pages").value,
+          body.querySelector(".rt-offset").value);
+      } catch (e) {
+        error.textContent = e.message;
+        return;
+      }
+      await refresh();
+    };
+    for (const cls of [".rt-pages", ".rt-offset"]) {
+      const input = body.querySelector(cls);
+      input.addEventListener("change", save);
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          input.blur();
+        }
+      });
+    }
+  },
+
+  renderSection({ body, item, editable, setSectionSummary }) {
+    body._readingTimeItem = item;
+    body._readingTimeEditable = editable;
+    const isRegular = item.isRegularItem();
+    const edit = body.querySelector(".rt-edit");
+    edit.hidden = !isRegular;
+    edit.style.display = isRegular ? "flex" : "none";
+    const pagesInput = body.querySelector(".rt-pages");
+    const offsetInput = body.querySelector(".rt-offset");
+    pagesInput.disabled = !editable;
+    offsetInput.disabled = !editable;
+    body.querySelector(".rt-error").textContent = "";
+    const sel = this.getSelection(item);
+    const doc = body.ownerDocument;
+    if (doc.activeElement !== pagesInput) {
+      pagesInput.value = sel ? sel.text.replace(/–/g, "-") : "";
+    }
+    if (doc.activeElement !== offsetInput) {
+      offsetInput.value = sel && sel.offset !== null ? String(sel.offset) : "";
+    }
+    body.querySelector(".rt-offset-row").style.display = sel ? "flex" : "none";
+    body.querySelector(".rt-summary").textContent = "Calculating…";
+    body.querySelector(".rt-details").textContent = "";
+    body.querySelector(".rt-note").textContent = "";
+    if (setSectionSummary) {
+      setSectionSummary("");
+    }
+  },
+
+  async renderSectionAsync({ body, item, setSectionSummary }) {
+    let entry = null;
+    try {
+      entry = await this.ensureEntry(item);
+    } catch (e) {
+      entry = null;
+    }
+    if (body._readingTimeItem !== item) {
+      return;
+    }
+    const est = this.estimate(item, entry);
+    const summary = body.querySelector(".rt-summary");
+    const details = body.querySelector(".rt-details");
+    const note = body.querySelector(".rt-note");
+    if (!est) {
+      summary.textContent = "No estimate";
+      details.textContent = item.isRegularItem()
+        ? "No indexed text and no page count. Enter the pages to read, or index the attachment."
+        : "This attachment has no indexed text.";
+      return;
+    }
+    const time = this.formatCellData(this.encode(est.minutes, est.flags, ""));
+    let text = `Reading time: ${time}`;
+    let progress = null;
+    try {
+      progress = await this.ensureProgress(entry);
+    } catch (e) {
+      progress = null;
+    }
+    if (body._readingTimeItem !== item) {
+      return;
+    }
+    const left = this.estimateLeft(item, entry, progress, est);
+    if (left) {
+      text += left.done ? " · Done" : ` · ${this.formatMinutes(left.minutes)} left`;
+    }
+    summary.textContent = text;
+    if (setSectionSummary) {
+      setSectionSummary(time);
+    }
+    const lines = [est.tooltip];
+    if (left) {
+      lines.push(`Reading position: ${left.label}`);
+    }
+    details.textContent = lines.join("\n");
+    details.style.whiteSpace = "pre-line";
+    if (est.selection) {
+      const off = this.getOffset(item, entry, est.selection);
+      note.textContent = `Offset ${off.offset >= 0 ? "+" : ""}${off.offset} (${off.source}). `
+        + "Only used for Time Left."
+        + (off.source === "assumed"
+          ? " Add an annotation in the PDF, or enter the offset, if the printed page numbers differ from the PDF's."
+          : "");
+    } else if (item.isRegularItem()) {
+      note.textContent = "Leave empty to count the whole item. Saved in the Extra field.";
+    }
+  },
+
+  // ---------------------------------------------------------------
   // Total for selected items
   // ---------------------------------------------------------------
 
@@ -839,6 +1255,11 @@ ReadingTime = {
     }
     const state = { token: 0, listener: null, observer: null, box: null, active: false };
     this._windows.set(win, state);
+    try {
+      win.MozXULElement.insertFTLIfNeeded("readingtime.ftl");
+    } catch (e) {
+      this.log(`could not load strings: ${e}`);
+    }
     // The item list is created asynchronously after the window loads
     for (let i = 0; i < 20 && !(win.ZoteroPane && win.ZoteroPane.itemsView); i++) {
       await Zotero.Promise.delay(500);
@@ -883,6 +1304,10 @@ ReadingTime = {
       }
       if (state.box) {
         state.box.remove();
+      }
+      const ftl = win.document.querySelector('link[href="readingtime.ftl"]');
+      if (ftl) {
+        ftl.remove();
       }
     } catch (e) {
       this.log(`window cleanup failed: ${e}`);
@@ -944,24 +1369,22 @@ ReadingTime = {
       if (token !== state.token) {
         return;
       }
-      const words = this.effectiveWords(entry);
-      if (!words) {
+      const est = this.estimate(item, entry);
+      if (!est) {
         continue;
       }
       withValue++;
-      const minutes = this.minutesFor(words);
-      totalMin += minutes;
-      approx = approx || !!entry.estimated || !!entry.pageEstimate;
-      let itemLeft = minutes;
-      if (!entry.pageEstimate) {
-        const progress = await this.ensureProgress(entry);
-        if (token !== state.token) {
-          return;
-        }
-        if (progress) {
-          started++;
-          itemLeft = this.timeLeft(entry, progress).minutes;
-        }
+      totalMin += est.minutes;
+      approx = approx || est.flags !== "";
+      let itemLeft = est.minutes;
+      const progress = await this.ensureProgress(entry);
+      if (token !== state.token) {
+        return;
+      }
+      const left = this.estimateLeft(item, entry, progress, est);
+      if (left) {
+        started++;
+        itemLeft = left.minutes;
       }
       leftMin += itemLeft;
     }
