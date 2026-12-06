@@ -31,6 +31,16 @@
               "strict_max_version": "10.0.*"
             }
           }
+        },
+        {
+          "version": "1.2.0",
+          "update_link": "https://github.com/gaute-dot/zotero_readingtime/releases/download/v1.2.0/zotero-readingtime-1.2.0.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "6.999",
+              "strict_max_version": "10.0.*"
+            }
+          }
         }
       ]
     }
