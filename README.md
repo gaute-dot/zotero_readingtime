@@ -76,7 +76,7 @@ To index an attachment, right-click it and choose *Reindex Item*, or use
 
 ## Requirements
 
-Zotero 7 through 10.
+Zotero 7 through 11.
 
 ## Updates
 

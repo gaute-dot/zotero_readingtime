@@ -64,6 +64,8 @@ ReadingTime = {
   _notifierID: null,
   _prefObserverIDs: [],
   _windows: new Map(),
+  // libraryView (Zotero 11) or window (Zotero 7-10) -> selection state
+  _views: new Map(),
   _sectionKey: null,
   _shutdown: false,
 
@@ -134,6 +136,9 @@ ReadingTime = {
     for (const win of [...this._windows.keys()]) {
       this.onMainWindowUnload(win);
     }
+    for (const key of [...this._views.keys()]) {
+      this.detachView(key);
+    }
     const mgr = Zotero.ItemTreeManager;
     for (const key of this._columnKeys) {
       try {
@@ -192,8 +197,8 @@ ReadingTime = {
     // persistent cache without re-reading the text.
     this._cache.clear();
     this.refreshColumns();
-    for (const win of this._windows.keys()) {
-      this.updateSelectionTotal(win);
+    for (const key of this._views.keys()) {
+      this.updateSelectionTotal(key);
     }
   },
 
@@ -1247,32 +1252,101 @@ ReadingTime = {
 
   // ---------------------------------------------------------------
   // Total for selected items
+  //
+  // Zotero 11 has library tabs: each tab is a "library view" with its own
+  // items list and item pane, created after the window has loaded and
+  // reported through onLibraryViewLoad / onLibraryViewUnload. Zotero 7-10
+  // have a single items list per window (ZoteroPane.itemsView).
   // ---------------------------------------------------------------
 
-  async onMainWindowLoad(win) {
+  hasLibraryViews() {
+    return parseInt(Zotero.version, 10) >= 11;
+  },
+
+  onMainWindowLoad(win) {
     if (this._windows.has(win) || this._shutdown) {
       return;
     }
-    const state = { token: 0, listener: null, observer: null, box: null, active: false };
-    this._windows.set(win, state);
+    this._windows.set(win, {});
     try {
       win.MozXULElement.insertFTLIfNeeded("readingtime.ftl");
     } catch (e) {
       this.log(`could not load strings: ${e}`);
     }
+    if (this.hasLibraryViews()) {
+      // Views that already exist (e.g. the plugin was enabled while Zotero
+      // was running); later ones arrive through onLibraryViewLoad
+      const current = win.ZoteroPane && win.ZoteroPane.libraryView;
+      if (current) {
+        this.onLibraryViewLoad(win, current);
+      }
+      return;
+    }
+    this.attachLegacyWindow(win);
+  },
+
+  onMainWindowUnload(win) {
+    for (const [key, state] of [...this._views]) {
+      if (state.win === win) {
+        this.detachView(key);
+      }
+    }
+    try {
+      const ftl = win.document.querySelector('link[href="readingtime.ftl"]');
+      if (ftl) {
+        ftl.remove();
+      }
+    } catch (e) {
+      this.log(`window cleanup failed: ${e}`);
+    }
+    this._windows.delete(win);
+  },
+
+  async onLibraryViewLoad(win, libraryView) {
+    if (!libraryView || this._views.has(libraryView) || this._shutdown) {
+      return;
+    }
+    const state = this.newViewState(win, libraryView);
+    this._views.set(libraryView, state);
+    // The items list may still be initialising when the view is reported
+    let itemsView = this.itemsViewOf(win, libraryView);
+    for (let i = 0; i < 20 && !itemsView; i++) {
+      await Zotero.Promise.delay(250);
+      if (this._shutdown || this._views.get(libraryView) !== state) {
+        return;
+      }
+      itemsView = this.itemsViewOf(win, libraryView);
+    }
+    if (!itemsView || !itemsView.onSelect || typeof itemsView.onSelect.addListener !== "function") {
+      this.log("library view has no item selection hook; selection total disabled there");
+      return;
+    }
+    state.itemsView = itemsView;
+    state.listener = () => this.updateSelectionTotal(libraryView);
+    itemsView.onSelect.addListener(state.listener);
+  },
+
+  onLibraryViewUnload(win, libraryView) {
+    this.detachView(libraryView);
+  },
+
+  /** Zotero 7-10: one items list per window. */
+  async attachLegacyWindow(win) {
+    const state = this.newViewState(win, null);
+    this._views.set(win, state);
     // The item list is created asynchronously after the window loads
     for (let i = 0; i < 20 && !(win.ZoteroPane && win.ZoteroPane.itemsView); i++) {
       await Zotero.Promise.delay(500);
-      if (this._shutdown || this._windows.get(win) !== state) {
+      if (this._shutdown || this._views.get(win) !== state) {
         return;
       }
     }
     const zp = win.ZoteroPane;
-    const view = zp && zp.itemsView;
-    if (view && view.onSelect && typeof view.onSelect.addListener === "function") {
+    const itemsView = zp && zp.itemsView;
+    if (itemsView && itemsView.onSelect && typeof itemsView.onSelect.addListener === "function") {
+      state.itemsView = itemsView;
       state.listener = () => this.updateSelectionTotal(win);
-      view.onSelect.addListener(state.listener);
-      state.view = view;
+      itemsView.onSelect.addListener(state.listener);
     } else if (zp && typeof zp.itemSelected === "function") {
       // Fallback: wrap ZoteroPane.itemSelected
       const original = zp.itemSelected;
@@ -1287,17 +1361,25 @@ ReadingTime = {
     }
   },
 
-  onMainWindowUnload(win) {
-    const state = this._windows.get(win);
+  newViewState(win, libraryView) {
+    return {
+      win, libraryView, itemsView: null, listener: null, original: null,
+      token: 0, observer: null, observedContainer: null, box: null, active: false,
+    };
+  },
+
+  detachView(key) {
+    const state = this._views.get(key);
     if (!state) {
       return;
     }
+    state.token++;
     try {
-      if (state.view && state.listener) {
-        state.view.onSelect.removeListener(state.listener);
+      if (state.itemsView && state.listener && state.itemsView.onSelect) {
+        state.itemsView.onSelect.removeListener(state.listener);
       }
-      if (state.original && win.ZoteroPane) {
-        win.ZoteroPane.itemSelected = state.original;
+      if (state.original && state.win.ZoteroPane) {
+        state.win.ZoteroPane.itemSelected = state.original;
       }
       if (state.observer) {
         state.observer.disconnect();
@@ -1305,31 +1387,86 @@ ReadingTime = {
       if (state.box) {
         state.box.remove();
       }
-      const ftl = win.document.querySelector('link[href="readingtime.ftl"]');
-      if (ftl) {
-        ftl.remove();
-      }
     } catch (e) {
-      this.log(`window cleanup failed: ${e}`);
+      this.log(`view cleanup failed: ${e}`);
     }
-    this._windows.delete(win);
+    this._views.delete(key);
   },
 
-  /** Element that shows "N items selected" in the item pane. */
-  findMessageBox(doc) {
-    return doc.getElementById("zotero-item-pane-message-box")
-      || doc.querySelector("item-message-pane");
+  /** Items list of a library view (Zotero 11) or of the window. */
+  itemsViewOf(win, libraryView) {
+    if (libraryView) {
+      if (libraryView.itemsView) {
+        return libraryView.itemsView;
+      }
+      const zp = win.ZoteroPane;
+      return zp && zp.libraryView === libraryView ? zp.itemsView : null;
+    }
+    return win.ZoteroPane ? win.ZoteroPane.itemsView : null;
   },
 
-  async updateSelectionTotal(win) {
-    const state = this._windows.get(win);
+  /** Every items list currently known, for redrawing the columns. */
+  allItemsViews() {
+    const views = new Set();
+    for (const state of this._views.values()) {
+      if (state.itemsView) {
+        views.add(state.itemsView);
+      }
+    }
+    for (const win of Zotero.getMainWindows()) {
+      const zp = win.ZoteroPane;
+      if (zp && zp.itemsView) {
+        views.add(zp.itemsView);
+      }
+    }
+    return [...views];
+  },
+
+  getSelectedItems(state) {
+    const view = state.itemsView;
+    if (view && typeof view.getSelectedItems === "function") {
+      return view.getSelectedItems() || [];
+    }
+    return state.win.ZoteroPane.getSelectedItems() || [];
+  },
+
+  /**
+   * Element that shows "N items selected" in the item pane. With library
+   * tabs there can be one per tab, so look inside the view first and
+   * otherwise take the one that is visible.
+   */
+  findMessageBox(state) {
+    const selectors = ["#zotero-item-pane-message-box", "item-message-pane"];
+    const view = state.libraryView;
+    if (view && typeof view.querySelector === "function") {
+      for (const sel of selectors) {
+        const el = view.querySelector(sel);
+        if (el) {
+          return el;
+        }
+      }
+    }
+    const doc = state.win.document;
+    for (const sel of selectors) {
+      const all = [...doc.querySelectorAll(sel)];
+      const visible = all.find((el) =>
+        (typeof el.checkVisibility === "function" ? el.checkVisibility() : true));
+      if (visible || all.length) {
+        return visible || all[0];
+      }
+    }
+    return null;
+  },
+
+  async updateSelectionTotal(key) {
+    const state = this._views.get(key);
     if (!state || this._shutdown) {
       return;
     }
     const token = ++state.token;
     let items = [];
     try {
-      items = win.ZoteroPane.getSelectedItems() || [];
+      items = this.getSelectedItems(state);
     } catch (e) {
       return;
     }
@@ -1347,7 +1484,7 @@ ReadingTime = {
       return;
     }
     state.active = true;
-    this.showTotal(win, state, "Reading time: calculating…", "");
+    this.showTotal(state, "Reading time: calculating\u2026", "");
 
     // Skip attachments whose parent is also selected
     const selectedIDs = new Set(items.map((i) => i.id));
@@ -1396,29 +1533,30 @@ ReadingTime = {
     } else {
       main = `Reading time: ${approx ? "~" : ""}${this.formatMinutes(totalMin)}`;
       if (started) {
-        main += ` · left: ${approx ? "~" : ""}${this.formatMinutes(leftMin)}`;
+        main += ` \u00b7 left: ${approx ? "~" : ""}${this.formatMinutes(leftMin)}`;
       }
     }
     let detail = `${withValue} of ${relevant.length} items with an estimate`;
     if (without) {
-      detail += ` · ${without} without`;
+      detail += ` \u00b7 ${without} without`;
     }
     if (started) {
-      detail += ` · ${started} started`;
+      detail += ` \u00b7 ${started} started`;
     }
-    this.showTotal(win, state, main, detail);
+    this.showTotal(state, main, detail);
   },
 
-  showTotal(win, state, main, detail) {
+  showTotal(state, main, detail) {
+    const win = state.win;
     const doc = win.document;
-    const container = this.findMessageBox(doc);
+    const container = this.findMessageBox(state);
     if (!container) {
       this.log("item pane message box not found; selection total not shown");
       return;
     }
     if (!state.box || state.box.ownerDocument !== doc) {
       const box = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
-      box.id = "readingtime-selection-total";
+      box.className = "readingtime-selection-total";
       box.style.cssText = "margin-top: 12px; text-align: center; line-height: 1.5;";
       const mainEl = doc.createElementNS("http://www.w3.org/1999/xhtml", "div");
       mainEl.className = "readingtime-main";
@@ -1571,10 +1709,9 @@ ReadingTime = {
     }
     // Fallback: force the visible rows of every item list to redraw
     try {
-      for (const win of Zotero.getMainWindows()) {
-        const tree = win.ZoteroPane && win.ZoteroPane.itemsView && win.ZoteroPane.itemsView.tree;
-        if (tree && typeof tree.invalidate === "function") {
-          tree.invalidate();
+      for (const view of this.allItemsViews()) {
+        if (view.tree && typeof view.tree.invalidate === "function") {
+          view.tree.invalidate();
         }
       }
     } catch (e) {
